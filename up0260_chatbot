@@ -1,0 +1,211 @@
+# 在你的 views module 裡（或新檔案 process_streamer.py）
+import multiprocessing as mp
+import time
+from django.http import StreamingHttpResponse, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.contrib.auth.decorators import login_required
+
+# 全域 registry：session_id -> {'proc': Process, 'queue': Queue, 'start_at': ts}
+PROCESS_REGISTRY = {}
+
+SENTINEL = "__STREAM_DONE__"
+
+def _stream_worker(session_id, user_id, url, user_message, analysis_type, out_q):
+    """
+    在子 process 執行，呼叫你現有的 blocking generator，
+    把每個 yield 放進 out_q。
+    """
+    try:
+        for chunk in stream_structured_command_and_receive_stream(
+            session_id, user_id, url, user_message, analysis_type
+        ):
+            # chunk 可能為 str，放入 queue
+            out_q.put(chunk)
+        # 正常結束
+    except Exception as e:
+        out_q.put(f"ERROR: worker exception: {repr(e)}")
+    finally:
+        # 用特殊 token 標示結束
+        out_q.put(SENTINEL)
+
+
+def _queue_iterator(session_id, timeout=30):
+    """
+    Django StreamingHttpResponse 使用的 iterator，
+    會從 queue 讀資料並 yield 給 client。
+    也會在 client disconnect 時嘗試清理。
+    """
+    entry = PROCESS_REGISTRY.get(session_id)
+    if not entry:
+        yield "ERROR: no such session\n\n"
+        return
+
+    q = entry['queue']
+    proc = entry['proc']
+
+    try:
+        while True:
+            try:
+                chunk = q.get(timeout=timeout)  # 若長時間沒資料，可以適度 timeout 檢查
+            except Exception:
+                # 超時檢查 process 是否存活
+                if not proc.is_alive():
+                    # 若 process 死掉但沒放 sentinel，強制結束
+                    break
+                continue
+
+            if chunk == SENTINEL:
+                break
+
+            # 根據你的前端期待格式，做適當包裝。
+            # 若你本來就回 text/event-stream 的 data: 格式，直接 yield
+            yield chunk
+    finally:
+        # 清理 registry（如果 process 已經結束）
+        try:
+            if session_id in PROCESS_REGISTRY:
+                # 終結 process（如果還活著）
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=1)
+                # 關閉 queue
+                try:
+                    entry['queue'].close()
+                except Exception:
+                    pass
+                del PROCESS_REGISTRY[session_id]
+        except Exception:
+            pass
+
+
+@login_required
+@csrf_exempt
+def chat(request):
+    """Start streaming（原 /api/chat/）"""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Invalid request method.'}, status=405)
+
+    user = request.user.esunuserprofile
+    user_id = str(user.user)
+    ip = request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR', '')
+    ip_sanit = (ip or '').replace('.', '')
+    session_id = user_id + ip_sanit
+
+    # 如果已經有進程在跑，回傳既有的 streaming endpoint（或強制 kill 再開）
+    if session_id in PROCESS_REGISTRY:
+        return JsonResponse({'error': 'Session already streaming'}, status=409)
+
+    user_message = request.POST.get('message', '')
+    analysis_type = request.POST.get('analysis_type', 'function_advise')
+    if not user_message:
+        return JsonResponse({'error': 'Message cannot be empty.'}, status=400)
+
+    # 建立跨 process queue（multiprocessing）
+    ctx = mp.get_context('fork')  # Linux 常用 fork；若遇 Windows 改 'spawn'
+    q = ctx.Queue()
+
+    # 建立並啟動 process（把原本的 blocking generator 放進子 process 執行）
+    proc = ctx.Process(
+        target=_stream_worker,
+        args=(session_id, user_id, "https://xxx/run_sse", f"emp_no:{user.empno} ，user_message: {user_message}", analysis_type, q),
+        daemon=True
+    )
+    proc.start()
+
+    # 註冊
+    PROCESS_REGISTRY[session_id] = {'proc': proc, 'queue': q, 'start_at': time.time()}
+
+    # 回傳 streaming response（不會阻塞主 request 錯誤—StreamingHttpResponse 本身會分 chunk 送出）
+    response = StreamingHttpResponse(_queue_iterator(session_id), content_type='text/event-stream')
+    response['Cache-Control'] = 'no-cache'
+    response['X-Accel-Buffering'] = 'no'  # 如果使用 nginx，關閉 proxy buffering
+    return response
+
+
+@csrf_exempt
+@login_required
+def stop_stream(request):
+    """Stop endpoint，前端按停止會呼叫這個 API"""
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Invalid request method.'}, status=405)
+
+    user = request.user.esunuserprofile
+    user_id = str(user.user)
+    ip = request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR', '')
+    session_id = user_id + ip.replace('.', '')
+
+    entry = PROCESS_REGISTRY.get(session_id)
+    if not entry:
+        return JsonResponse({'error': 'No running session'}, status=404)
+
+    proc = entry['proc']
+    q = entry['queue']
+
+    # 直接 terminate 子 process（立即中斷 requests.iter_lines）
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=1)
+
+    # 放 sentinel 讓讀 iterator 結束（避免 blocking）
+    try:
+        q.put(SENTINEL)
+    except Exception:
+        pass
+
+    # 清理 registry
+    try:
+        del PROCESS_REGISTRY[session_id]
+    except KeyError:
+        pass
+
+    return JsonResponse({'stopped': True})
+-------------------
+
+❗你需要做的 Apache 設定（非常重要）
+
+要讓 StreamingHttpResponse 真正「即時」：
+
+（1）Apache 需关掉 buffering
+
+你的 Apache 處理 proxy 時，必須設定：
+
+ProxyPass /api/chat/ http://127.0.0.1:8000/api/chat/ retry=0
+ProxyPassReverse /api/chat/ http://127.0.0.1:8000/api/chat/
+SetEnv proxy-sendchunked
+
+
+如果你用的是 WSGI DaemonMode，也要開：
+
+WSGIChunkedRequest On
+
+若你沒有 reverse proxy，而是 Apache 直接跑 mod_wsgi：
+
+也 OK，StreamingHttpResponse 可以直接 chunk 送出。
+
+❗（2）避免 Apache output buffering
+
+在你的 view 回傳時加入：
+
+response['X-Accel-Buffering'] = 'no'
+response['Cache-Control'] = 'no-cache'
+
+❗（3）mod_wsgi 需啟用 daemon mode（否則會被阻塞）
+
+你的 Apache VirtualHost 配置必須類似這樣：
+
+WSGIDaemonProcess myapp processes=10 threads=10 display-name=%{GROUP}
+WSGIProcessGroup myapp
+WSGIScriptAlias / /path/to/wsgi.py
+
+
+並且：
+
+WSGIApplicationGroup %{GLOBAL}
+
+這樣：
+
+Django 的 StreamingHttpResponse 可以正常工作
+
+multiprocessing 子行程可以被建立
+
+按停止 → 立刻 kill 子行程 → SSE 立即中止
