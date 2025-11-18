@@ -85,8 +85,8 @@ def chat(request):
     if request.method != 'POST':
         return JsonResponse({'error': 'Invalid request method.'}, status=405)
 
-    user = request.user.esunuserprofile
-    user_id = str(user.user)
+    user = 
+    user_id =
     ip = request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR', '')
     ip_sanit = (ip or '').replace('.', '')
     session_id = user_id + ip_sanit
@@ -129,8 +129,8 @@ def stop_stream(request):
     if request.method != 'POST':
         return JsonResponse({'error': 'Invalid request method.'}, status=405)
 
-    user = request.user.esunuserprofile
-    user_id = str(user.user)
+    user = 
+    user_id = 
     ip = request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR', '')
     session_id = user_id + ip.replace('.', '')
 
